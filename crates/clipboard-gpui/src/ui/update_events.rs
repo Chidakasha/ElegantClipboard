@@ -66,6 +66,22 @@ impl UpdateController {
         true
     }
 
+    fn offer(&mut self, release: ReleaseInfo) {
+        // The rate-limit fallback confirms a version without its installer.
+        let release = match &self.state {
+            UpdateCheck::Checking {
+                offer: Some(known), ..
+            } if release.setup_url.is_none() && known.version == release.version => {
+                Arc::clone(known)
+            }
+            _ => Arc::new(release),
+        };
+        self.state = UpdateCheck::Available {
+            release,
+            download_error: None,
+        };
+    }
+
     pub(super) fn fail(&mut self, message: String) {
         self.state = match &self.state {
             UpdateCheck::Downloading { task, .. } => UpdateCheck::Available {
@@ -248,10 +264,7 @@ impl ClipboardView {
                         cx,
                     );
                 }
-                self.update_controller.state = UpdateCheck::Available {
-                    release: Arc::new(release),
-                    download_error: None,
-                };
+                self.update_controller.offer(release);
             }
             Err(error) if automatic => {
                 tracing::warn!(%error, "Automatic update check failed");
@@ -350,6 +363,30 @@ mod tests {
             &controller.state,
             UpdateCheck::Available { release, download_error: Some(_) } if release.version == "2.0.1"
         ));
+    }
+
+    #[test]
+    fn recheck_without_installer_details_only_keeps_the_same_version_downloadable() {
+        for (version, downloadable) in [("2.0.1", true), ("2.0.2", false)] {
+            let mut controller = UpdateController {
+                state: UpdateCheck::Checking {
+                    automatic: false,
+                    offer: Some(release()),
+                },
+                ..UpdateController::new()
+            };
+            controller.offer(ReleaseInfo {
+                version: version.into(),
+                setup_url: None,
+                sha256_url: None,
+                download_size: 0,
+            });
+            assert!(matches!(
+                &controller.state,
+                UpdateCheck::Available { release, .. } if release.version == version
+            ));
+            assert_eq!(controller.download_task().is_some(), downloadable);
+        }
     }
 
     #[test]
