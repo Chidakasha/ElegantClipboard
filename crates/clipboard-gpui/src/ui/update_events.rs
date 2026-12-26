@@ -8,6 +8,8 @@ pub(super) enum UpdateCheck {
     Idle,
     Checking {
         automatic: bool,
+        /// Restored if a manual recheck fails.
+        offer: Option<Arc<ReleaseInfo>>,
     },
     UpToDate,
     Available {
@@ -46,10 +48,35 @@ impl UpdateController {
         }
     }
 
+    fn begin_check(&mut self, automatic: bool) -> bool {
+        let offer = match &mut self.state {
+            UpdateCheck::Checking {
+                automatic: background,
+                ..
+            } => {
+                // A user opening the window should see the result of the in-flight check.
+                *background &= automatic;
+                return false;
+            }
+            UpdateCheck::Idle | UpdateCheck::UpToDate | UpdateCheck::Failed(_) => None,
+            UpdateCheck::Available { release, .. } if !automatic => Some(Arc::clone(release)),
+            _ => return false,
+        };
+        self.state = UpdateCheck::Checking { automatic, offer };
+        true
+    }
+
     pub(super) fn fail(&mut self, message: String) {
         self.state = match &self.state {
             UpdateCheck::Downloading { task, .. } => UpdateCheck::Available {
                 release: Arc::clone(&task.release),
+                download_error: Some(message),
+            },
+            UpdateCheck::Checking {
+                offer: Some(release),
+                ..
+            } => UpdateCheck::Available {
+                release: Arc::clone(release),
                 download_error: Some(message),
             },
             _ => UpdateCheck::Failed(message),
@@ -127,22 +154,11 @@ impl ClipboardView {
     }
 
     fn request_update_check(&mut self, automatic: bool, cx: &mut Context<Self>) {
-        match &mut self.update_controller.state {
-            UpdateCheck::Checking {
-                automatic: background,
-            } => {
-                // A user opening the window should see the result of the in-flight check.
-                *background &= automatic;
-                return;
-            }
-            UpdateCheck::Idle | UpdateCheck::UpToDate | UpdateCheck::Failed(_) => {}
-            _ => return,
+        if !self.update_controller.begin_check(automatic) {
+            return;
         }
-        if self.send(Command::CheckUpdate, cx) {
-            self.update_controller.state = UpdateCheck::Checking { automatic };
-            cx.notify();
-        } else {
-            self.update_controller.state = UpdateCheck::Failed(
+        if !self.send(Command::CheckUpdate, cx) {
+            self.update_controller.fail(
                 tr(
                     self.language,
                     "无法启动检查，请稍后重试",
@@ -151,6 +167,7 @@ impl ClipboardView {
                 .into(),
             );
         }
+        cx.notify();
     }
 
     pub(super) fn start_update_download(&mut self, cx: &mut Context<Self>) {
@@ -213,7 +230,10 @@ impl ClipboardView {
     ) -> bool {
         let automatic = matches!(
             self.update_controller.state,
-            UpdateCheck::Checking { automatic: true }
+            UpdateCheck::Checking {
+                automatic: true,
+                ..
+            }
         );
         match result {
             Ok(status) => {
@@ -311,6 +331,25 @@ mod tests {
             sha256_url: Some("https://example.org/app-setup.exe.sha256".into()),
             download_size: 100,
         })
+    }
+
+    #[test]
+    fn manual_recheck_starts_from_an_offer_and_keeps_it_on_failure() {
+        let mut controller = UpdateController {
+            state: UpdateCheck::Available {
+                release: release(),
+                download_error: None,
+            },
+            ..UpdateController::new()
+        };
+        assert!(!controller.begin_check(true));
+        assert!(controller.begin_check(false));
+        assert!(!controller.begin_check(false));
+        controller.fail("offline".into());
+        assert!(matches!(
+            &controller.state,
+            UpdateCheck::Available { release, download_error: Some(_) } if release.version == "2.0.1"
+        ));
     }
 
     #[test]
