@@ -2,37 +2,23 @@ use super::{GithubRelease, UpdateStatus, parse_version, update_status};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local};
 use std::time::Duration;
-use ureq::http::{HeaderMap, HeaderValue, Response, header::AUTHORIZATION};
+use ureq::http::{HeaderMap, Response};
 
 const LATEST: &str = "https://github.com/Y-ASLant/ElegantClipboard/releases/latest";
 const TAG_PREFIX: &str = "https://github.com/Y-ASLant/ElegantClipboard/releases/tag/v";
 
-// Keep credentials on the API request only, never on the shared download agent.
 pub(super) fn releases(
     agent: &ureq::Agent,
     url: &str,
-    token: Option<&str>,
 ) -> Result<Response<ureq::Body>, ureq::Error> {
-    let request = || {
-        agent
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
-            .config()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build()
-    };
-    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty())
-        && let Ok(mut auth) = HeaderValue::from_str(&format!("Bearer {token}"))
-    {
-        auth.set_sensitive(true);
-        let response = request().header(AUTHORIZATION, auth).call()?;
-        if !matches!(response.status().as_u16(), 401 | 403 | 429) {
-            return Ok(response);
-        }
-        // A token can be revoked or exhaust its quota after the build ships.
-    }
-    request().call()
+    agent
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .config()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .call()
 }
 
 // GitHub's latest redirect excludes prereleases. Never use it to answer a beta check.
@@ -145,78 +131,6 @@ pub(super) fn starts_with_version(body: &str, version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn authentication_is_request_scoped_and_rejected_tokens_retry_once_anonymously() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
-        use std::thread;
-        use std::time::Instant;
-
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let url = format!("http://{}/releases", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
-        let server = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            for (status, expect_auth) in [
-                (200, true),
-                (200, false),
-                (200, false),
-                (401, true),
-                (200, false),
-                (403, true),
-                (200, false),
-                (429, true),
-                (429, false),
-                (302, true),
-            ] {
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            thread::sleep(Duration::from_millis(2))
-                        }
-                        Err(error) => panic!("loopback accept: {error}"),
-                    }
-                };
-                stream.set_nonblocking(false).unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let mut authenticated = false;
-                for line in BufReader::new(&stream).lines() {
-                    let line = line.unwrap();
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("authorization")
-                    {
-                        assert!(value.trim() == "Bearer fixture");
-                        authenticated = true;
-                    }
-                }
-                assert_eq!(authenticated, expect_auth, "response status: {status}");
-                write!(stream, "HTTP/1.1 {status} Test\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            }
-        });
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .timeout_global(Some(Duration::from_secs(3)))
-            .build()
-            .into();
-        let check = |token| releases(&agent, &url, token).unwrap().status().as_u16();
-        assert_eq!(check(Some(" fixture ")), 200);
-        assert_eq!(check(None), 200);
-        assert_eq!(check(Some(" ")), 200);
-        for expected in [200, 200, 429, 302] {
-            assert_eq!(check(Some("fixture")), expected);
-        }
-        server.join().unwrap();
-    }
 
     #[test]
     fn rate_limit_fallback_is_stable_only_and_preserves_retry_time() {

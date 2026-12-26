@@ -68,11 +68,10 @@ fn agent() -> ureq::Agent {
 /// Check for newer builds and return the same channel's changelog.
 pub fn fetch_latest(current: &str) -> Result<UpdateStatus> {
     let agent = agent();
-    let mut response = github::releases(&agent, RELEASES_API, option_env!("UPDATER_GITHUB_TOKEN"))
-        .map_err(|error| match error {
-            ureq::Error::Timeout(_) => anyhow::anyhow!("连接 GitHub 超时，请检查网络或代理设置"),
-            _ => anyhow::anyhow!("无法连接 GitHub，请检查网络或代理设置"),
-        })?;
+    let mut response = github::releases(&agent, RELEASES_API).map_err(|error| match error {
+        ureq::Error::Timeout(_) => anyhow::anyhow!("连接 GitHub 超时，请检查网络或代理设置"),
+        _ => anyhow::anyhow!("无法连接 GitHub，请检查网络或代理设置"),
+    })?;
     let status = response.status();
     if !status.is_success() {
         let error = github::api_error(status.as_u16(), response.headers());
